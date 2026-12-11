@@ -18,6 +18,8 @@ import fcntl
 import glob
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -37,6 +39,7 @@ CLOSED_FILE = os.path.join(STATE_DIR, "closed.log")
 DEFAULTS = {"idle_hours": 8.0, "check_minutes": 5.0, "dry_run": False}
 IDLE_STATES = {"idle", "done"}
 TAIL_BYTES = 4 * 1024 * 1024
+UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 
 def herdr_bin():
@@ -105,7 +108,7 @@ def list_agents():
 
 def last_message_time(session_id):
     """Epoch seconds of the last user/assistant entry in the transcript, or None."""
-    if not session_id:
+    if not session_id or not UUID_RE.match(session_id):
         return None
     paths = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{session_id}.jsonl"))
     if not paths:
@@ -203,9 +206,14 @@ def close_row(row, dry_run):
     if dry_run:
         return
     herdr("pane", "close", row["pane_id"])
+    # The resume line is meant to be pasted into a shell: quote what came from outside,
+    # and keep terminal titles (which programs set freely) to one tab-free line.
+    safe_title = re.sub(r"[\x00-\x1f\x7f]", " ", str(title))
+    resume = f"cd {shlex.quote(cwd)} && claude --resume {shlex.quote(sid)}" if UUID_RE.match(sid) \
+        else f"(no session id; cwd {shlex.quote(cwd)})"
     with open(CLOSED_FILE, "a") as f:
         f.write(f"{dt.datetime.now().isoformat(timespec='seconds')}\t{fmt_hours(row['idle'])}\t"
-                f"{title}\tcd {cwd} && claude --resume {sid}\n")
+                f"{safe_title}\t{resume}\n")
     herdr("notification", "show", "Closed idle Claude session",
           "--body", f"{title} (idle {fmt_hours(row['idle'])})", "--sound", "none", check=False)
 
