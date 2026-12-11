@@ -31,11 +31,12 @@ Requires herdr 0.9.0+ and Python 3.11+ on `PATH`. macOS and Linux.
   (`~/.claude/projects/*/<session-id>.jsonl`), and
 - the last time herdr saw the agent change state.
 
-**Quit sessions.** When Claude Code exits it leaves its shell showing
-`Resume this session with: claude --resume <id>`. Once that pane has sat at its
-prompt for `quit_grace_minutes` (15 by default, so you can still use the shell right
-after quitting), it is closed. A pane where the plugin earlier saw Claude running
-counts too.
+**Quit sessions.** When Claude Code exits it leaves its shell sitting at a prompt.
+A pane where the plugin earlier saw Claude running (as reported by herdr) and that is
+now a bare idle shell is closed after `quit_grace_minutes` (15 by default, so you can
+still use the shell right after quitting). Text on the screen never decides this:
+anything can print Claude's exit message. A session started and quit between two
+checks is not noticed.
 
 **Tabs and workspaces.** When a pane is closed, its tab is closed too if every other
 pane in it is a bare idle shell. If that leaves nothing but bare idle shells in the

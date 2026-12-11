@@ -11,8 +11,8 @@ Subcommands:
 Closes:
   - Claude panes idle >= idle_hours. Idle time = since the later of the last
     user/assistant message in the transcript and the last herdr state change.
-  - Panes where Claude has quit and left a shell at its prompt, after
-    quit_grace_minutes.
+  - Panes where herdr earlier reported Claude running and that are now a bare
+    shell at its prompt (Claude quit), after quit_grace_minutes.
   - The tab, and the whole workspace, when everything else left in it is a bare
     idle shell (no agent, nothing running, no background jobs).
 Never closes the focused pane, working or blocked agents, other agents, or any
@@ -189,7 +189,9 @@ def idle_shell(pane_id):
 
 def quit_screen(pane_id):
     """Session id if the pane's screen ends with Claude Code's exit message and a
-    bare prompt ("Resume this session with: / claude --resume <id> / prompt")."""
+    bare prompt ("Resume this session with: / claude --resume <id> / prompt").
+    Only used to fill in a missing session id for the resume log, never to decide
+    whether a pane is closed."""
     try:
         lines = [l.rstrip() for l in herdr("pane", "read", pane_id).splitlines() if l.strip()]
     except Exception:
@@ -252,9 +254,12 @@ def evaluate(update_state=True, idle_hours=None, quit_grace=None):
         pid = p["pane_id"]
         if p.get("agent") or p.get("focused"):
             continue
-        sid = quit_screen(pid) or (claude_seen.get(pid) or {}).get("sid")
-        if not sid or not idle_shell(pid):
+        # Only a pane where herdr itself reported Claude running counts. Screen text is
+        # never the trigger: anything can print Claude's exit message into a terminal.
+        seen_claude = claude_seen.get(pid)
+        if not seen_claude or not idle_shell(pid):
             continue
+        sid = seen_claude.get("sid") or quit_screen(pid) or ""
         since = (state.get("quit") or {}).get(pid, now)
         quit_state[pid] = since
         waited = now - since

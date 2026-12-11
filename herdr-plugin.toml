@@ -1,7 +1,7 @@
 # Closes idle and quit Claude Code panes and the tabs/workspaces they leave empty (see config.example.toml).
 id = "scottfoster.idle-closer"
 name = "Idle Claude Closer"
-version = "0.2.0"
+version = "0.2.1"
 min_herdr_version = "0.9.0"
 description = "Closes idle and quit Claude Code sessions, plus the tabs and workspaces they leave empty"
 platforms = ["linux", "macos"]
