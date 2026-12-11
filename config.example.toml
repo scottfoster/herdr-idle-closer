@@ -4,6 +4,13 @@
 # Close a Claude session after this many hours with no activity.
 idle_hours = 8
 
+# After Claude quits and leaves a shell at its prompt, close that pane after this many minutes.
+quit_grace_minutes = 15
+
+# Also close the tab / the whole workspace when nothing else is running in it.
+close_empty_tabs = true
+close_empty_workspaces = true
+
 # How often the background checker looks, in minutes.
 check_minutes = 5
 

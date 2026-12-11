@@ -1,9 +1,9 @@
-# Closes Claude Code panes that have sat idle longer than idle_hours (see config.example.toml).
+# Closes idle and quit Claude Code panes and the tabs/workspaces they leave empty (see config.example.toml).
 id = "scottfoster.idle-closer"
 name = "Idle Claude Closer"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.9.0"
-description = "Closes Claude Code sessions that have been idle for hours"
+description = "Closes idle and quit Claude Code sessions, plus the tabs and workspaces they leave empty"
 platforms = ["linux", "macos"]
 
 # Startup hooks are one-shot: this launches a detached checker and returns.
@@ -24,6 +24,6 @@ command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/run.sh\" \"$@\"", "sh", "
 
 [[actions]]
 id = "sweep"
-title = "Idle closer: close idle sessions now"
+title = "Idle closer: clean up now"
 contexts = ["workspace"]
 command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/run.sh\" \"$@\"", "sh", "sweep"]

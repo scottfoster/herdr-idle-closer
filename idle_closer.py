@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Close Claude Code panes in herdr that have been idle longer than idle_hours.
+"""Keep herdr tidy: close Claude Code sessions that sit idle, and the shells they leave.
 
 Subcommands:
   start    launch the background checker (detached) unless one is running
   daemon   run the checker loop in the foreground
-  status   list Claude sessions and how long each has been idle (closes nothing)
-  sweep    run one check now and close what is over the limit
+  status   list Claude panes, idle times and what is due to close (closes nothing)
+  sweep    run one check now and close what is due
   stop     stop the background checker
 
-Idle time = time since the later of (a) the last user/assistant message in the
-session's transcript and (b) the last time herdr saw the agent change state or
-saw it focused/working. Focused, working and blocked sessions are never closed.
+Closes:
+  - Claude panes idle >= idle_hours. Idle time = since the later of the last
+    user/assistant message in the transcript and the last herdr state change.
+  - Panes where Claude has quit and left a shell at its prompt, after
+    quit_grace_minutes.
+  - The tab, and the whole workspace, when everything else left in it is a bare
+    idle shell (no agent, nothing running, no background jobs).
+Never closes the focused pane, working or blocked agents, other agents, or any
+pane with a command running.
 """
 import argparse
 import datetime as dt
@@ -36,7 +42,8 @@ LOCK_FILE = os.path.join(STATE_DIR, "daemon.lock")
 PID_FILE = os.path.join(STATE_DIR, "daemon.pid")
 LOG_FILE = os.path.join(STATE_DIR, "idle-closer.log")
 CLOSED_FILE = os.path.join(STATE_DIR, "closed.log")
-DEFAULTS = {"idle_hours": 8.0, "check_minutes": 5.0, "dry_run": False}
+DEFAULTS = {"idle_hours": 8.0, "quit_grace_minutes": 15.0, "check_minutes": 5.0, "dry_run": False,
+            "close_empty_tabs": True, "close_empty_workspaces": True}
 IDLE_STATES = {"idle", "done"}
 TAIL_BYTES = 4 * 1024 * 1024
 UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
@@ -153,24 +160,73 @@ def fmt_hours(sec):
     return f"{sec / 3600:.1f}h"
 
 
-def evaluate(update_state=True, idle_hours=None):
-    """Return (rows, cfg). Each row: dict with agent info, idle seconds, reason."""
+SHELLS = {"bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "elvish", "xonsh"}
+PROMPT_END = re.compile(r"[\$%#>:❯➜»λ]\s*$")
+RESUME_LINE = re.compile(r"^\s*claude --resume ([0-9a-fA-F-]{36})\s*$")
+
+
+def list_panes():
+    data = json.loads(herdr("pane", "list"))
+    return data.get("result", {}).get("panes", [])
+
+
+def idle_shell(pane_id):
+    """True when the pane is just a shell at its prompt: nothing in the foreground
+    but the shell, and the shell has no child processes (no background jobs)."""
+    try:
+        info = json.loads(herdr("pane", "process-info", "--pane", pane_id))["result"]["process_info"]
+    except Exception:
+        return False
+    shell_pid = info.get("shell_pid")
+    procs = info.get("foreground_processes") or []
+    if not shell_pid or info.get("foreground_process_group_id") != shell_pid:
+        return False
+    if any(p.get("name", "").lstrip("-") not in SHELLS for p in procs):
+        return False
+    kids = subprocess.run(["pgrep", "-P", str(shell_pid)], capture_output=True, text=True)
+    return not kids.stdout.strip()
+
+
+def quit_screen(pane_id):
+    """Session id if the pane's screen ends with Claude Code's exit message and a
+    bare prompt ("Resume this session with: / claude --resume <id> / prompt")."""
+    try:
+        lines = [l.rstrip() for l in herdr("pane", "read", pane_id).splitlines() if l.strip()]
+    except Exception:
+        return None
+    if len(lines) < 3 or lines[-3].strip() != "Resume this session with:":
+        return None
+    m = RESUME_LINE.match(lines[-2])
+    if not m or not PROMPT_END.search(lines[-1]):
+        return None
+    return m.group(1)
+
+
+def evaluate(update_state=True, idle_hours=None, quit_grace=None):
+    """Return (rows, panes, cfg). Rows cover Claude panes (running or quit), each with
+    idle seconds and a reason; reason "over limit" or "quit" means close it."""
     cfg = load_config()
     if idle_hours is not None:
         cfg["idle_hours"] = idle_hours
+    if quit_grace is not None:
+        cfg["quit_grace_minutes"] = quit_grace
     now = time.time()
     state = load_state()
-    seen = {}
+    if "agents" not in state:  # state from 0.1.0 was the agents map alone
+        state = {"agents": state}
+    agents_state, claude_seen, quit_state = {}, dict(state.get("claude_panes", {})), {}
     rows = []
+    panes = list_panes()
     for a in list_agents():
         if a.get("agent") != "claude":
             continue
         sid = (a.get("agent_session") or {}).get("value")
         key = f"{a.get('pane_id')}|{sid}"
-        prev = state.get(key)
+        prev = state["agents"].get(key)
         seq = a.get("state_change_seq")
         status = a.get("agent_status")
         last_msg = last_message_time(sid)
+        claude_seen[a["pane_id"]] = {"sid": sid, "seen": now}
         if a.get("focused") or status not in IDLE_STATES:
             since = now  # active or being looked at: clock restarts
         elif prev is None:
@@ -179,9 +235,8 @@ def evaluate(update_state=True, idle_hours=None):
             since = now  # changed state since last check
         else:
             since = prev["since"]
-        seen[key] = {"seq": seq, "since": since}
-        idle_from = max(since, last_msg or 0)
-        idle = max(0.0, now - idle_from)
+        agents_state[key] = {"seq": seq, "since": since}
+        idle = max(0.0, now - max(since, last_msg or 0))
         if a.get("focused"):
             reason = "focused"
         elif status not in IDLE_STATES:
@@ -191,21 +246,31 @@ def evaluate(update_state=True, idle_hours=None):
         else:
             reason = "idle"
         rows.append({**a, "session_id": sid, "idle": idle, "reason": reason})
+    # Panes where Claude has exited and left a shell sitting at its prompt.
+    live = {p["pane_id"] for p in panes}
+    for p in panes:
+        pid = p["pane_id"]
+        if p.get("agent") or p.get("focused"):
+            continue
+        sid = quit_screen(pid) or (claude_seen.get(pid) or {}).get("sid")
+        if not sid or not idle_shell(pid):
+            continue
+        since = (state.get("quit") or {}).get(pid, now)
+        quit_state[pid] = since
+        waited = now - since
+        rows.append({**p, "session_id": sid, "idle": waited,
+                     "terminal_title_stripped": "Claude session (quit)",
+                     "reason": "quit" if waited >= cfg["quit_grace_minutes"] * 60 else "quit, waiting"})
     if update_state:
-        save_state(seen)
-    return rows, cfg
+        save_state({"agents": agents_state, "quit": quit_state,
+                    "claude_panes": {k: v for k, v in claude_seen.items() if k in live}})
+    return rows, panes, cfg
 
 
-def close_row(row, dry_run):
+def record_closed(row):
     title = row.get("terminal_title_stripped") or row.get("pane_id")
     cwd = row.get("cwd") or "~"
     sid = row.get("session_id") or ""
-    msg = f"{'[dry run] would close' if dry_run else 'closing'} {row['pane_id']} " \
-          f"idle {fmt_hours(row['idle'])}: {title} ({cwd})"
-    log(msg)
-    if dry_run:
-        return
-    herdr("pane", "close", row["pane_id"])
     # The resume line is meant to be pasted into a shell: quote what came from outside,
     # and keep terminal titles (which programs set freely) to one tab-free line.
     safe_title = re.sub(r"[\x00-\x1f\x7f]", " ", str(title))
@@ -214,38 +279,94 @@ def close_row(row, dry_run):
     with open(CLOSED_FILE, "a") as f:
         f.write(f"{dt.datetime.now().isoformat(timespec='seconds')}\t{fmt_hours(row['idle'])}\t"
                 f"{safe_title}\t{resume}\n")
-    herdr("notification", "show", "Closed idle Claude session",
-          "--body", f"{title} (idle {fmt_hours(row['idle'])})", "--sound", "none", check=False)
 
 
-def sweep(only_pane=None, idle_hours=None):
-    rows, cfg = evaluate(idle_hours=idle_hours)
-    for row in rows:
-        if only_pane and row["pane_id"] != only_pane:
+def describe(row):
+    what = "quit" if row["reason"] == "quit" else f"idle {fmt_hours(row['idle'])}"
+    return f"{row['pane_id']} ({what}): {row.get('terminal_title_stripped') or ''} ({row.get('cwd') or '~'})"
+
+
+def sweep(only_pane=None, idle_hours=None, quit_grace=None):
+    rows, panes, cfg = evaluate(idle_hours=idle_hours, quit_grace=quit_grace)
+    dry = cfg.get("dry_run", False)
+    targets = {r["pane_id"]: r for r in rows if r["reason"] in ("over limit", "quit")
+               and (not only_pane or r["pane_id"] == only_pane)}
+    if not targets:
+        return rows, cfg, []
+    by_ws, by_tab = {}, {}
+    for p in panes:
+        by_ws.setdefault(p.get("workspace_id"), []).append(p)
+        by_tab.setdefault(p.get("tab_id"), []).append(p)
+    empty_cache = {}
+
+    def leftover(p):
+        """Pane that may go with its tab/workspace: a target, or a bare idle shell."""
+        pid = p["pane_id"]
+        if pid in targets:
+            return True
+        if p.get("agent") or p.get("focused"):
+            return False
+        if pid not in empty_cache:
+            empty_cache[pid] = idle_shell(pid)
+        return empty_cache[pid]
+
+    actions = []  # (kind, id, [target rows])
+    done = set()
+    for ws, ws_panes in by_ws.items():
+        mine = [targets[p["pane_id"]] for p in ws_panes if p["pane_id"] in targets]
+        if not mine:
             continue
-        if row["reason"] == "over limit":
-            try:
-                close_row(row, cfg.get("dry_run", False))
-            except Exception as e:
-                log(f"failed to close {row['pane_id']}: {e}")
-    return rows, cfg
+        if cfg.get("close_empty_workspaces", True) and all(leftover(p) for p in ws_panes):
+            actions.append(("workspace", ws, mine))
+            done.update(p["pane_id"] for p in ws_panes)
+            continue
+        for tab in {targets[p["pane_id"]].get("tab_id") for p in ws_panes if p["pane_id"] in targets}:
+            tab_panes = by_tab.get(tab, [])
+            tab_mine = [targets[p["pane_id"]] for p in tab_panes if p["pane_id"] in targets]
+            if cfg.get("close_empty_tabs", True) and all(leftover(p) for p in tab_panes):
+                actions.append(("tab", tab, tab_mine))
+                done.update(p["pane_id"] for p in tab_panes)
+        for r in mine:
+            if r["pane_id"] not in done:
+                actions.append(("pane", r["pane_id"], [r]))
+    closed = []
+    for kind, ident, mine in actions:
+        for r in mine:
+            log(f"{'[dry run] would close' if dry else 'closing'} {describe(r)}")
+        log(f"{'[dry run] would close' if dry else 'closing'} {kind} {ident}")
+        if dry:
+            continue
+        try:
+            herdr(kind, "close", ident)
+        except Exception as e:
+            log(f"failed to close {kind} {ident}: {e}")
+            continue
+        for r in mine:
+            record_closed(r)
+        closed.append((kind, ident, mine))
+    if closed:
+        n = sum(len(m) for _, _, m in closed)
+        extra = [f"{sum(k == kind for k, _, _ in closed)} {kind}s" for kind in ("tab", "workspace")
+                 if any(k == kind for k, _, _ in closed)]
+        herdr("notification", "show", f"Closed {n} Claude session{'s' if n != 1 else ''}",
+              "--body", ", ".join(extra) or "panes only", "--sound", "none", check=False)
+    return rows, cfg, actions
 
 
 def cmd_status(notify=False):
-    rows, cfg = evaluate()
+    rows, _, cfg = evaluate()
     out = [f"config {config_path()}",
-           f"limit {cfg['idle_hours']}h, every {cfg['check_minutes']}m"
-           f"{', DRY RUN' if cfg.get('dry_run') else ''}; checker "
+           f"limit {cfg['idle_hours']}h idle, quit panes after {cfg['quit_grace_minutes']}m, "
+           f"every {cfg['check_minutes']}m{', DRY RUN' if cfg.get('dry_run') else ''}; checker "
            f"{'running' if daemon_pid() else 'not running'}"]
     for r in sorted(rows, key=lambda r: -r["idle"]):
-        out.append(f"{fmt_hours(r['idle']):>6}  {r['reason']:<10}  {r['pane_id']:<8}  "
+        out.append(f"{fmt_hours(r['idle']):>6}  {r['reason']:<13}  {r['pane_id']:<8}  "
                    f"{r.get('terminal_title_stripped', '')}")
     print("\n".join(out))
     if notify:
-        over = sum(r["reason"] == "over limit" for r in rows)
+        due = sum(r["reason"] in ("over limit", "quit") for r in rows)
         herdr("notification", "show", "Idle Claude sessions",
-              "--body", f"{len(rows)} sessions, {over} over the {cfg['idle_hours']}h limit",
-              "--sound", "none", check=False)
+              "--body", f"{len(rows)} Claude panes, {due} due to close", "--sound", "none", check=False)
 
 
 def daemon_pid():
@@ -310,7 +431,8 @@ def main():
     ap.add_argument("cmd", choices=["start", "daemon", "status", "sweep", "stop"])
     ap.add_argument("--notify", action="store_true", help="status: also show a herdr notification")
     ap.add_argument("--only-pane", help="sweep: act on this pane id only (for testing)")
-    ap.add_argument("--idle-hours", type=float, help="sweep: override the limit (needs --only-pane)")
+    ap.add_argument("--idle-hours", type=float, help="sweep: override the idle limit (needs --only-pane)")
+    ap.add_argument("--quit-grace", type=float, help="sweep: override quit_grace_minutes")
     args = ap.parse_args()
     if args.cmd == "start":
         cmd_start()
@@ -321,11 +443,10 @@ def main():
     elif args.cmd == "sweep":
         if args.idle_hours is not None and not args.only_pane:
             ap.error("--idle-hours needs --only-pane")
-        rows, _ = sweep(args.only_pane, args.idle_hours)
-        closed = [r for r in rows if r["reason"] == "over limit"
-                  and (not args.only_pane or r["pane_id"] == args.only_pane)]
-        print(f"{len(closed)} over the limit" + "".join(
-            f"\n  {r['pane_id']} {fmt_hours(r['idle'])} {r.get('terminal_title_stripped', '')}" for r in closed))
+        _, cfg, actions = sweep(args.only_pane, args.idle_hours, args.quit_grace)
+        verb = "would close" if cfg.get("dry_run") else "closed"
+        print(f"{len(actions)} to close" if not actions else "\n".join(
+            f"{verb} {kind} {ident}: " + "; ".join(describe(r) for r in mine) for kind, ident, mine in actions))
     elif args.cmd == "stop":
         cmd_stop()
 

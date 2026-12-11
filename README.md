@@ -1,8 +1,11 @@
 # herdr-idle-closer
 
-A [herdr](https://herdr.dev) plugin that closes Claude Code sessions you forgot about.
-Every few minutes it checks your herdr panes and closes any Claude Code session that
-has been idle for longer than a limit you set (8 hours by default).
+A [herdr](https://herdr.dev) plugin that keeps herdr tidy. Every few minutes it:
+
+- closes Claude Code sessions that have been idle longer than a limit you set
+  (8 hours by default),
+- closes panes where Claude has quit and left a shell sitting at its prompt, and
+- closes the tab, and the whole workspace, when nothing else is running in it.
 
 ## Install
 
@@ -21,18 +24,30 @@ Requires herdr 0.9.0+ and Python 3.11+ on `PATH`. macOS and Linux.
 
 ## What gets closed
 
-A Claude Code pane is closed when it has been idle for at least `idle_hours`.
-Idle time runs from the later of:
+**Idle sessions.** A Claude Code pane is closed when it has been idle for at least
+`idle_hours`. Idle time runs from the later of:
 
 - the last user or assistant message in the session's transcript
   (`~/.claude/projects/*/<session-id>.jsonl`), and
 - the last time herdr saw the agent change state.
 
+**Quit sessions.** When Claude Code exits it leaves its shell showing
+`Resume this session with: claude --resume <id>`. Once that pane has sat at its
+prompt for `quit_grace_minutes` (15 by default, so you can still use the shell right
+after quitting), it is closed. A pane where the plugin earlier saw Claude running
+counts too.
+
+**Tabs and workspaces.** When a pane is closed, its tab is closed too if every other
+pane in it is a bare idle shell. If that leaves nothing but bare idle shells in the
+workspace, the whole workspace is closed. A bare idle shell means no agent, nothing
+running in the foreground and no background jobs.
+
 These are **never** closed:
 
 - the pane you have focused
-- agents that are `working`
-- agents that are `blocked` (waiting on a permission prompt or question)
+- agents that are `working` or `blocked` (waiting on a permission prompt or question)
+- other agents (Codex, Gemini, ...)
+- any pane with a command running, and any tab or workspace that holds one
 
 Closing a pane ends the session, but its history is kept. Every close shows a herdr
 notification and appends a line to `~/.local/state/herdr-idle-closer/closed.log`
@@ -52,9 +67,12 @@ herdr plugin config-dir scottfoster.idle-closer
 ```
 
 ```toml
-idle_hours = 8      # close after this many idle hours
-check_minutes = 5   # how often to check
-dry_run = false     # true = log what would close, close nothing
+idle_hours = 8                 # close Claude sessions idle this many hours
+quit_grace_minutes = 15        # close quit-Claude shells after this many minutes
+close_empty_tabs = true        # also close the tab when nothing else runs in it
+close_empty_workspaces = true  # ...and the workspace
+check_minutes = 5              # how often to check
+dry_run = false                # true = log what would close, close nothing
 ```
 
 Changes apply at the next check. No restart needed.
@@ -64,7 +82,7 @@ Changes apply at the next check. No restart needed.
 | Action | What it does |
 |---|---|
 | `scottfoster.idle-closer.status` | Notification with how many sessions are over the limit |
-| `scottfoster.idle-closer.sweep` | Check now and close anything over the limit |
+| `scottfoster.idle-closer.sweep` | Check now and close everything that is due |
 | `scottfoster.idle-closer.start` | Start the background checker if it is not running |
 
 From a terminal, `run.sh status` in the plugin folder lists every session with its
