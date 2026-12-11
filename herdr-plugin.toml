@@ -1,0 +1,29 @@
+# Closes Claude Code panes that have sat idle longer than idle_hours (see config.example.toml).
+id = "scottfoster.idle-closer"
+name = "Idle Claude Closer"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Closes Claude Code sessions that have been idle for hours"
+platforms = ["linux", "macos"]
+
+# Startup hooks are one-shot: this launches a detached checker and returns.
+[[startup]]
+command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/run.sh\" \"$@\"", "sh", "start"]
+
+[[actions]]
+id = "start"
+title = "Idle closer: start background checker"
+contexts = ["workspace"]
+command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/run.sh\" \"$@\"", "sh", "start"]
+
+[[actions]]
+id = "status"
+title = "Idle closer: show idle sessions"
+contexts = ["workspace"]
+command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/run.sh\" \"$@\"", "sh", "status", "--notify"]
+
+[[actions]]
+id = "sweep"
+title = "Idle closer: close idle sessions now"
+contexts = ["workspace"]
+command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/run.sh\" \"$@\"", "sh", "sweep"]

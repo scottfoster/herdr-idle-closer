@@ -1,0 +1,11 @@
+# Idle Claude Closer settings. Edit the copy in `herdr plugin config-dir scottfoster.idle-closer`.
+# Changes apply at the next check; no restart needed.
+
+# Close a Claude session after this many hours with no activity.
+idle_hours = 8
+
+# How often the background checker looks, in minutes.
+check_minutes = 5
+
+# true = only log what would be closed, close nothing.
+dry_run = false
